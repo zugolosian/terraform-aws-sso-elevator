@@ -2324,3 +2324,147 @@ def test_handle_request_for_access_submittion_submits_a_normal_request_with_its_
     named = _request(main_module, reason="debugging prod issue", account_name="aft")
     mock_process.assert_called_once_with(request=named, requester=requester, client=client)
     client.chat_postMessage.assert_not_called()
+
+
+@pytest.fixture
+def async_cli(main_module, monkeypatch):
+    """Real CLI validation and deferred storage, with AWS and Slack replaced at their boundaries."""
+    table, invokes = FakeTable(), MagicMock()
+    monkeypatch.setattr(main_module.lazy, "dynamodb", table)
+    monkeypatch.setattr(main_module.lazy, "deferred_dynamodb", table)
+    monkeypatch.setattr(main_module.lazy, "lambda_client", invokes)
+    monkeypatch.setattr(main_module.slack_auth, "signing_secret", "test-signing-secret")
+    requester = main_module.entities.slack.User(id="U_REQ", email="req@example.com", real_name="Requester")
+    monkeypatch.setattr(main_module.slack_helpers, "get_user_by_email", lambda *_: requester)
+    monkeypatch.setattr(main_module.slack_helpers, "get_user", lambda *_: requester)
+    event = _cli_request_event(
+        body={
+            "account": "111111111111",
+            "permission_set": "FullOrgAdmin",
+            "reason": "debugging",
+            "duration": "47",
+            "async": True,
+            "verified_user_id": "forged-user-id",  # Never trusted, even from an authenticated caller.
+        },
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_ReadOnly_x/req@example.com",
+    )
+    return SimpleNamespace(main=main_module, table=table, invokes=invokes, event=event, requester=requester)
+
+
+def test_async_cli_accepts_before_processing_and_resumes_once_with_the_verified_identity(async_cli):
+    main = async_cli.main
+    context = SimpleNamespace(get_remaining_time_in_millis=lambda: 600_000)
+    seen = []
+
+    def process(request, requester, client):
+        # Approval processing runs with the patient clients and Lambda budget, even after a CLI invocation.
+        assert 539 < main.sso.seconds_left() <= 540  # noqa: PLR2004
+        assert main.sso_client is main.SLACK_ROUTE_CLIENTS[0]
+        assert client.timeout == main.SLACK_ROUTE_SLACK_TIMEOUT_SECONDS
+        assert requester == async_cli.requester
+        seen.append(request)
+
+    with patch.object(main, "process_access_request", side_effect=process):
+        response = main.lambda_handler(async_cli.event, context)
+        assert response["statusCode"] == 202  # noqa: PLR2004
+        assert json.loads(response["body"]) == {"ok": True, "message": "Request accepted for processing. Follow updates in Slack."}
+        assert seen == []  # The HTTP response is independent of approval lookup/grant duration.
+        invoke = async_cli.invokes.invoke.call_args.kwargs
+        assert invoke["InvocationType"] == "Event"
+        reference = json.loads(invoke["Payload"])
+        assert set(reference) == {"cli_ref"}
+        stored = json.dumps(list(async_cli.table.items.values()))
+        for credential in (SIGNATURE, SESSION_TOKEN, "X-Amz-Credential", "sts.eu-central-1.amazonaws.com"):
+            assert credential not in stored + invoke["Payload"]
+        main.lambda_handler(reference, context)
+        main.lambda_handler(reference, context)
+    (request,) = seen
+    assert request.verified_user_id == "u-req"
+    assert request.verified_email == "req@example.com"
+    assert request.verified_arn.endswith("/AWSReservedSSO_ReadOnly_x/req@example.com")
+    assert request.request_source == "cli"
+    assert request.account_id == "111111111111"
+    assert request.permission_set_name == "FullOrgAdmin"
+    assert request.account_name == "aft"
+    assert request.permission_duration == main.timedelta(minutes=47)
+    assert async_cli.table.items == {}
+
+
+@pytest.mark.parametrize("mode", ["rejected-proof", "untrusted-identity", "wrong-slack-user"])
+def test_async_cli_does_not_queue_an_unverified_request(async_cli, monkeypatch, mode):
+    main = async_cli.main
+    if mode == "rejected-proof":
+        main.cli_proof.fetch_caller_identity.side_effect = main.cli_proof.ProofRejected("STS refused the proof")
+    elif mode == "untrusted-identity":
+        main.cli_proof.fetch_caller_identity.side_effect = lambda _: main.cli_proof.CallerIdentity(
+            arn="arn:aws:iam::111111111111:user/not-sso", account="111111111111"
+        )
+    else:
+        monkeypatch.setattr(main.slack_helpers, "get_user_by_email", lambda *_: MagicMock(id="U_OTHER", email="other@example.com"))
+    assert main.handle_cli_access_request(async_cli.event) == main.cli_auth.GENERIC_REJECTION
+    assert async_cli.table.items == {}
+    async_cli.invokes.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["edited-identity", "expired", "forged-reference"])
+def test_async_cli_refuses_tampered_expired_or_forged_jobs(async_cli, monkeypatch, mode):
+    main = async_cli.main
+    assert main.handle_cli_access_request(async_cli.event)["statusCode"] == 202  # noqa: PLR2004
+    reference = json.loads(async_cli.invokes.invoke.call_args.kwargs["Payload"])
+    (item,) = async_cli.table.items.values()
+    if mode == "edited-identity":
+        item["body"]["S"] = item["body"]["S"].replace('"u-req"', '"u-other"')
+    elif mode == "expired":
+        now = datetime.now(UTC).timestamp()
+        monkeypatch.setattr("slack_sdk.signature.time", lambda: now + 301)
+    else:
+        reference = {"cli_ref": "cli#" + "0" * 32, "body": item["body"]["S"]}
+    with patch.object(main, "process_access_request") as process:
+        main.lambda_handler(reference, SimpleNamespace(get_remaining_time_in_millis=lambda: 600_000))
+    process.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["store", "rejected-invoke", "ambiguous-invoke"])
+def test_async_cli_does_not_report_acceptance_when_submission_fails(async_cli, failure):
+    main = async_cli.main
+    if failure == "store":
+        async_cli.table.put_error = RuntimeError("DynamoDB unavailable")
+    elif failure == "rejected-invoke":
+        async_cli.invokes.invoke.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "Invoke"
+        )
+    else:
+        async_cli.invokes.invoke.side_effect = botocore.exceptions.ReadTimeoutError(endpoint_url="https://lambda")
+    response = main.handle_cli_access_request(async_cli.event)
+    assert response["statusCode"] == 502  # noqa: PLR2004
+    assert "Check Slack before retrying" in json.loads(response["body"])["message"]
+    assert bool(async_cli.table.items) == (failure == "ambiguous-invoke")
+
+
+@pytest.mark.parametrize("already_shown", [False, True])
+def test_async_cli_reports_processing_failures_without_duplicating_an_existing_notification(async_cli, already_shown):
+    main = async_cli.main
+    main.handle_cli_access_request(async_cli.event)
+    reference = json.loads(async_cli.invokes.invoke.call_args.kwargs["Payload"])
+    failure = main.ShownOnRequest("Grant failed") if already_shown else RuntimeError("Slack lookup failed")
+    with (
+        patch.object(main, "process_access_request", side_effect=failure),
+        patch.object(main.app.client, "chat_postMessage") as post,
+    ):
+        main.lambda_handler(reference, SimpleNamespace(get_remaining_time_in_millis=lambda: 600_000))
+    if already_shown:
+        post.assert_not_called()
+    else:
+        post.assert_called_once_with(
+            channel="U_REQ",
+            text="Your CLI access request could not be processed. Check the approval channel or contact an administrator.",
+        )
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_cli_requires_an_explicit_boolean_for_async(main_module, value):
+    event = _cli_request_event(
+        body={"account": "111111111111", "permission_set": "Foo", "reason": "x", "duration": "1", "async": value},
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_ReadOnly_x/req@example.com",
+    )
+    assert main_module.handle_cli_access_request(event)["statusCode"] == 400  # noqa: PLR2004

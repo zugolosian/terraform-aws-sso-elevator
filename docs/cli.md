@@ -10,6 +10,20 @@ Give users these module outputs:
 - `requester_api_id`: only if users reach the API through a custom domain. The identity proof names the REST API id, and a custom-domain URL does not contain it, so users also set it with `--api-id` or `ELEVATOR_API_ID`.
 - `requester_api_execution_arn_cli`: for cross-account permission sets, below.
 
+## Asynchronous API Requests
+
+API clients that wait for access separately can include `"async": true` in the operation JSON inside the signed proof envelope. Omit it, or send `false`, to keep the synchronous response used by the `elevator` CLI. The field must be a JSON boolean and is covered by the proof's payload hash.
+
+With `async` enabled, the Lambda still verifies the caller through STS, maps their Identity Store and Slack identities, and validates the account, permission set and duration before responding. It then queues the verified request and returns `202`:
+
+```json
+{"ok": true, "message": "Request accepted for processing. Follow updates in Slack."}
+```
+
+This confirms acceptance for processing. Approval lookups, policy decisions, Slack posting and any automatic grant happen afterwards, with the same rules as a Slack submission. A refusal or grant appears in Slack; a failure before the request can be posted gets a best-effort direct message to the requester. Clients can start polling IAM Identity Center after `202`, but must not treat it as access granted or approval pending.
+
+Queue failures return `502`. An invoke timeout can hide a successful submission, so check Slack before retrying. Identity validation still runs behind API Gateway's timeout; asynchronous processing removes the slower approval work from that response window.
+
 ## Requirements
 
 - The deployment account must belong to an AWS Organization: the API's resource policy is built from the organization id. To read the organization, the principal running Terraform needs `organizations:DescribeOrganization` for the `aws_organizations_organization` data source. That data source also calls `organizations:ListAccounts`, and outside the management account it ignores an access denied there. Where `ListAccounts` succeeds (the management account or a delegated administrator), it also needs `organizations:ListRoots` and `organizations:ListAWSServiceAccessForOrganization`.

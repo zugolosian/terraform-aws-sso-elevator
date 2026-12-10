@@ -177,8 +177,10 @@ def lambda_handler(event: str, context):  # noqa: ANN001, ANN201
     if cli:
         sso.start_deadline(context, CLI_RESPONSE_BUDGET_SECONDS)
         return handle_cli_access_request(event)
-    # A deferred run is the Slack route's work, so it gets the Slack route's clients and budget.
+    # Deferred work, from Slack or the CLI, gets the patient clients and the full Lambda budget.
     sso.start_deadline(context)
+    if "cli_ref" in event:
+        return process_cli_access_request(event)
     if "lazy_ref" in event:
         return lazy_runner.run_deferred(app, lazy, event)
     if lazy_runner.carries_deferred_marker(event):
@@ -215,6 +217,9 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
             logger.info(f"Rejected CLI request: {e}")
             return cli_auth.GENERIC_REJECTION
         body = envelope.payload
+        asynchronous = body.get("async", False)
+        if not isinstance(asynchronous, bool):
+            return _cli_response(400, "async must be a boolean.")
 
         # Coerced to "" rather than left as whatever JSON type the caller
         # sent -- account_id in particular gets passed straight into
@@ -441,6 +446,18 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
         if rejection := slack_helpers.request_rejection(request):
             return _cli_response(400, f"{rejection}.")
 
+        if asynchronous:
+            try:
+                lazy.start_cli(request.model_dump(mode="json"))
+            except Exception as e:
+                logger.exception(f"Could not confirm submission of a deferred CLI request: {e}")
+                return _cli_response(502, "Could not confirm request submission. Check Slack before retrying; the request may still run.")
+            return {
+                "statusCode": 202,
+                "headers": {"content-type": "application/json"},
+                "body": json.dumps({"ok": True, "message": "Request accepted for processing. Follow updates in Slack."}),
+            }
+
         decision, succeeded, result = process_access_request(request=request, requester=requester, client=app.client)
 
         if not succeeded:
@@ -478,6 +495,29 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
         except Exception:
             logger.exception("Failed to post the CLI access request error notification to Slack")
         return _cli_response(500, "An unexpected error occurred while processing the request.")
+
+
+def process_cli_access_request(event: dict) -> dict:
+    """Resume a validated request with the same approval logic and time budget as a Slack submission."""
+    body = lazy.take_cli(event.get("cli_ref"))
+    if body is None:
+        return {"statusCode": 200}
+    request = slack_helpers.RequestForAccess.model_validate(body)
+    try:
+        requester = slack_helpers.get_user(app.client, request.requester_slack_id)
+        process_access_request(request=request, requester=requester, client=app.client)
+    except ShownOnRequest as e:
+        logger.exception(f"Deferred CLI request failed after it was posted: {e}")
+    except Exception as e:
+        logger.exception(f"Error processing a deferred CLI request: {e}")
+        try:
+            app.client.chat_postMessage(
+                channel=request.requester_slack_id,
+                text="Your CLI access request could not be processed. Check the approval channel or contact an administrator.",
+            )
+        except Exception as notification_error:
+            logger.exception(f"Could not notify the CLI requester of the failure: {notification_error}")
+    return {"statusCode": 200}
 
 
 def _cli_success_message(result: access_control.GrantResult | None) -> str:

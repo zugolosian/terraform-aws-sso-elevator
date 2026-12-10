@@ -8,7 +8,7 @@
 - **EventBridge Scheduler** one-time schedules (group `schedule_group_name`). Each grant gets one that revokes it. Each pending request gets a reminder for approvers and an expiry that removes the Approve/Discard buttons after `request_expiration_hours`.
 - **EventBridge rules** that start the revoker on `schedule_expression` (revocation sweep, default nightly at 23:00 UTC) and `schedule_expression_for_check_on_inconsistency` (warning only, default every 2 hours).
 - **Config bucket** (`config_s3_bucket_name` output): the approval rules (`config/approval-config.json`, written by Terraform) and the requester's cache. Approval rules live here rather than in Lambda environment variables because those are capped at 4 KB in total, which large rule sets exceed.
-- **DynamoDB table** named after `requester_lambda_name`: requester state: [deferred Slack runs](#deferred-slack-runs) and the [click lock](#click-lock).
+- **DynamoDB table** named after `requester_lambda_name`: requester state: [deferred Slack runs](#deferred-slack-runs), [asynchronous CLI requests](#asynchronous-cli-requests) and the [click lock](#click-lock).
 - **Audit bucket** ([audit.md](audit.md)).
 - **SSM parameters** holding the Slack bot token and signing secret ([slack.md](slack.md)).
 
@@ -21,7 +21,7 @@
    - **Granted.** It writes a `grant` audit entry and deletes the other revoke schedules for the same access (account + permission set + user, or group + user) that end at or before the new end time. Those requests show Extended. Of two grants racing for the same access, exactly one schedule survives. A shorter re-request leaves the longer schedule in place; the earlier revoke ends the access.
    - **Refused** (the create call is rejected, or the assignment ends `FAILED`). It deletes only its own schedule and shows the request as Failed.
    - **Unknown** (a timeout, a 5xx, a polling error or a `ConflictException`). It keeps every schedule, because the create may have gone through. The request shows Unconfirmed and says that an earlier revoke may end the access sooner.
-   - **Still provisioning** when the wait runs out. It keeps every schedule and shows the request as Granted, still provisioning. The wait ends 60 seconds before the Lambda timeout (`lambda_timeout`), or 20 seconds after a CLI request arrives, since API Gateway gives up at 29 seconds. The CLI then reports success with the revoke time.
+   - **Still provisioning** when the wait runs out. It keeps every schedule and shows the request as Granted, still provisioning. The wait ends 60 seconds before the Lambda timeout (`lambda_timeout`), or 20 seconds after a synchronous CLI request arrives, since API Gateway gives up at 29 seconds. A synchronous CLI response then reports success with the revoke time; asynchronous requests report the grant in Slack.
 5. **Revocation.** When the schedule fires, the revoker checks that the assignment (or membership) exists, deletes it, writes a `revoke` audit entry and updates Slack. It never shows "Access ended" while the deletion is still running: a deletion still in progress 60 seconds before the timeout fails the run, so Lambda retries it. If the access is missing while IAM Identity Center is still creating it, the revoker schedules the same revoke again 5 minutes later and ends the run without an audit entry or a Slack update. Each later run checks again, with no limit on the number of checks. If it is missing with nothing in flight, the revoker deletes its schedule and writes a `revoke` entry with `error_message` `assignment not found at revoke time`. It shows Ended only on a request that says the access is live, and otherwise replies "Nothing to revoke" in the request's thread. Ended is sent to the requester by direct message, even when the request message is gone or cannot be updated.
 6. **Sweep.** The nightly revoker run deletes every user-level assignment that has no pending revocation schedule, in the accounts and permission sets the rules name. It also removes every member of a configured group (`group_config`) who has no pending revocation schedule. The 2-hourly check only warns in Slack about them.
 
@@ -61,6 +61,14 @@ With `aws_sns_topic_subscription_email` set, a deferred run sends its event to t
 
 At DEBUG, Slack Bolt logs every incoming Slack request in full, including the verification token and response URLs. `log_level` does not reach Bolt's logger, but a DEBUG root logger does, such as Lambda's own application log level set to DEBUG. Use that only briefly, and only where the logs are as protected as the Slack secrets.
 
+## Asynchronous CLI Requests
+
+CLI API clients can opt in with `"async": true` in the signed operation payload ([API contract](cli.md#asynchronous-api-requests)). The default remains synchronous. The requester verifies the STS proof and identity mapping before storing the validated request, including the verified Identity Store UserId and email. It stores no proof URL, AWS credentials or session token.
+
+The same table and signing mechanism as deferred Slack runs protect the stored request. A second Lambda invocation receives only `{"cli_ref": "cli#<32 hex characters>"}`. It deletes the item as it reads it, verifies its signature and freshness, and runs the shared approval logic with the patient clients and Lambda time budget. Redelivery cannot process it again. The item TTL and asynchronous event age limits are the same as for Slack runs.
+
+The API returns `202` after queueing; denials and grant outcomes appear in Slack afterwards. Processing errors get a best-effort DM unless the request already shows the failure. A worker that cannot load its item raises an error, leaving only its reference in the dead-letter event. A crash after claiming the item does not rerun the request: the requester checks Slack before submitting again.
+
 ## Click Lock
 
 Two clicks on the same request can run at once in different Lambda containers: two Approves, or an Approve and a Discard. A lock item per request message, `request#<channel id>#<message ts>`, lets only one of them decide. Only conditional writes change it, and it expires after 7 days.
@@ -97,7 +105,7 @@ Other dependencies, and what an outage of each does:
 
 - **Config bucket, at cold start.** The requester and revoker read the approval rules when they start (or, with SnapStart, after each restore). If the read fails, the Lambda fails to start rather than run with no rules. Warm environments keep working.
 - **SSM or Slack, at requester cold start.** The requester reads both Slack secrets and calls Slack's `auth.test` before serving anything, so CLI requests fail too while Slack is unreachable for a cold start. The revoker and attribute-syncer read the bot token per invocation and carry on without Slack if it fails: access is still removed.
-- **DynamoDB.** Without the requester's table, Slack clicks and form submissions fail with a message to the user ([deferred Slack runs](#deferred-slack-runs)). The CLI does not use the table.
+- **DynamoDB.** Without the requester's table, Slack clicks and form submissions fail with a message to the user ([deferred Slack runs](#deferred-slack-runs)), and asynchronous CLI submissions return `502`. Synchronous CLI intake does not use the table.
 - **Audit bucket.** Audit writes never block a grant's scheduling or a revocation; lost entries go to the Lambda's CloudWatch logs. See [audit.md](audit.md) and [accepted risks](accepted-risks.md#an-s3-outage-loses-audit-records-from-the-bucket).
 - **EventBridge Scheduler.** If the revocation schedule cannot be created, nothing is granted: the requester reports the request as failed in Slack and writes an `incomplete` audit entry. If the older schedules of the same access cannot be deleted after a grant, they stay and the requester's grant message says the extension may end at the earlier time.
 

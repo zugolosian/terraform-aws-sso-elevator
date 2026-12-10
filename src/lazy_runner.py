@@ -1,4 +1,4 @@
-"""Bolt lazy listeners that never put Slack's secrets in the async event.
+"""Deferred requester work that never puts credentials in the async event.
 
 Bolt's own runner re-invokes the Lambda with the whole API Gateway event, so a run that timed out or crashed
 mailed Slack's token, response URLs and signature to the dead-letter topic. See docs/architecture.md#deferred-slack-runs."""
@@ -31,6 +31,7 @@ DEFERRED_BOTO_CONFIG = botocore.config.Config(connect_timeout=2, read_timeout=5,
 
 REFERENCE_SOURCE = "sso-elevator/requester-lazy-ref"
 LAZY_REF = re.compile(r"lazy#[0-9a-f]{32}")
+CLI_REF = re.compile(r"cli#[0-9a-f]{32}")
 SECRET_FIELDS = ("token", "response_url", "response_urls")
 # Signed into every stored body. Slack never sends it, so a stored body replayed to the public route is refused.
 DEFERRED_MARKER = "sso_elevator_deferred"
@@ -90,25 +91,12 @@ class StoredLazyRunner(LazyListenerRunner):
     def start(self, function: Callable[..., None], request: BoltRequest) -> None:  # noqa: ARG002
         body = {k: v for k, v in request.body.items() if k not in SECRET_FIELDS} | {DEFERRED_MARKER: True}
         raw_body = json.dumps(body)
-        timestamp = str(int(time.time()))
         ref = f"lazy#{secrets.token_hex(16)}"
         listener = request.lazy_function_name
         where = _where(ref, listener, body)
         failed = CLICK_FAILED if body.get("type") == "block_actions" else SUBMIT_FAILED
         try:
-            self.dynamodb.put_item(
-                TableName=self.table_name,
-                Item={
-                    "pk": {"S": ref},
-                    "kind": {"S": "lazy"},
-                    "body": {"S": raw_body},
-                    "function": {"S": listener},
-                    "signature": {"S": SignatureVerifier(self.signing_secret()).generate_signature(timestamp=timestamp, body=raw_body)},
-                    "timestamp": {"S": timestamp},
-                    "created_at": {"N": timestamp},
-                    "expires_at": {"N": str(int(timestamp) + ITEM_TTL_SECONDS)},
-                },
-            )
+            self._store(ref, "lazy", raw_body, listener)
         except Exception as e:
             logger.exception(f"Could not store a deferred run: {e}", extra=where)
             self._tell_user(request, where, failed)
@@ -140,6 +128,61 @@ class StoredLazyRunner(LazyListenerRunner):
             # A timeout can hide an invoke Lambda accepted; the run then finds its item.
             logger.exception(f"Deferred run's invoke has an unknown outcome: {e}", extra=where)
             self._tell_user(request, where, MAYBE_LOST)
+
+    def _store(self, ref: str, kind: str, raw_body: str, listener: str = "") -> None:
+        timestamp = str(int(time.time()))
+        self.dynamodb.put_item(
+            TableName=self.table_name,
+            Item={
+                "pk": {"S": ref},
+                "kind": {"S": kind},
+                "body": {"S": raw_body},
+                "function": {"S": listener},
+                "signature": {"S": SignatureVerifier(self.signing_secret()).generate_signature(timestamp=timestamp, body=raw_body)},
+                "timestamp": {"S": timestamp},
+                "created_at": {"N": timestamp},
+                "expires_at": {"N": str(int(timestamp) + ITEM_TTL_SECONDS)},
+            },
+        )
+
+    def start_cli(self, body: dict) -> None:
+        """Queue a validated CLI request, not its short-lived STS proof. Only the reference reaches Lambda's event/DLQ."""
+        ref = f"cli#{secrets.token_hex(16)}"
+        self._store(ref, "cli", json.dumps(body))
+        try:
+            self.lambda_client.invoke(
+                FunctionName=self.function_name,
+                InvocationType="Event",
+                Payload=json.dumps({"cli_ref": ref}),
+            )
+        except ClientError as e:
+            if e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 500) < 500:  # noqa: PLR2004
+                self._delete(ref, {"key_suffix": ref[-8:]})
+            raise
+
+    def take_cli(self, ref: object) -> dict | None:
+        """Claim one signed CLI request. A redelivery, edited item or expired signature cannot process it again."""
+        if not isinstance(ref, str) or not CLI_REF.fullmatch(ref):
+            return None
+        try:
+            item = self.deferred_dynamodb.delete_item(
+                TableName=self.table_name,
+                Key={"pk": {"S": ref}},
+                ConditionExpression="kind = :cli",
+                ExpressionAttributeValues={":cli": {"S": "cli"}},
+                ReturnValues="ALL_OLD",
+            )["Attributes"]
+        except ClientError as e:
+            if _is_condition_failure(e):
+                return None
+            raise
+        raw_body = item["body"]["S"]
+        if not SignatureVerifier(self.signing_secret()).is_valid(
+            body=raw_body, timestamp=item["timestamp"]["S"], signature=item["signature"]["S"]
+        ):
+            logger.warning("Refused a deferred CLI request with an invalid or expired signature", extra={"key_suffix": ref[-8:]})
+            return None
+        return json.loads(raw_body)
 
     def warm(self) -> None:
         """Opens the ack path's connections after a SnapStart restore, best effort, so the first click doesn't pay for them."""

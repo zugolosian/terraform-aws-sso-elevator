@@ -35,6 +35,9 @@ from errors import ShownOnRequest
 logger = config.get_logger(service="slack")
 cfg = config.get_config()
 
+# Avoid fetching the workspace directory for small approver groups.
+SLACK_DIRECTORY_LOOKUP_THRESHOLD = 20
+
 
 class RequestForAccess(BaseModel):
     kind: Literal["account"] = "account"
@@ -793,7 +796,33 @@ def get_max_duration_block(cfg: config.Config) -> list[Option]:
         ]
 
 
+def _find_approvers_in_directory(client: WebClient, approver_emails: list[str]) -> tuple[list[entities.slack.User], list[str]]:
+    remaining = {email.casefold() for email in approver_emails}
+    found: dict[str, entities.slack.User] = {}
+    cursor = None
+    while remaining:
+        response = client.users_list(limit=200, cursor=cursor)
+        for user in response["members"]:
+            email = (user.get("profile", {}).get("email") or "").casefold()
+            # lookupByEmail treats deactivated users as missing; users.list includes them.
+            if user.get("deleted") or email not in remaining:
+                continue
+            found[email] = parse_user({"user": user})
+            remaining.remove(email)
+        cursor = response.get("response_metadata", {}).get("next_cursor")
+        if not cursor:
+            break
+
+    return (
+        [found[email.casefold()] for email in approver_emails if email.casefold() in found],
+        [email for email in approver_emails if email.casefold() not in found],
+    )
+
+
 def find_approvers_in_slack(client: WebClient, approver_emails: list[str]) -> tuple[list[entities.slack.User], list[str]]:
+    if len(approver_emails) >= SLACK_DIRECTORY_LOOKUP_THRESHOLD:
+        return _find_approvers_in_directory(client, approver_emails)
+
     approvers = []
     approver_emails_not_found = []
 

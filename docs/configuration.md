@@ -146,6 +146,12 @@ When a Slack email's domain differs from the one in IAM Identity Center, `second
 - The request message in Slack shows a :warning: line when a requester was matched through a fallback domain.
 - If different people share a local part across domains, a request can resolve to the wrong user. Use it only when you cannot align the domains, and remove the entries once you have.
 
+## Approver Lookups
+
+For fewer than 20 approvers, Elevator looks up each email individually in Slack. For larger groups, it fetches the workspace directory in pages of up to 200 users and matches the configured emails locally, stopping when all approvers are found or the directory ends. This can reduce API calls for broad approver groups without caching the directory between requests.
+
+Both paths treat deactivated users as missing. Directory lookups need the `users:read` and `users:read.email` scopes already included in the Slack app manifest. A directory API failure stops the lookup rather than treating unchecked approvers as missing. Approval authorization is unchanged.
+
 ## Approver Mentions
 
 By default, Elevator looks up eligible approvers in Slack and mentions them in the request thread. For teams with large approver groups, set `mention_approvers = false` to leave requests in the approval channel without notifying every approver. Elevator still looks the approvers up: a request fails when none of them is in Slack, and the thread notes any that are missing.

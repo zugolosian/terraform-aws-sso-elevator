@@ -477,6 +477,80 @@ def test_find_approvers_in_slack_treats_users_not_found_as_the_expected_case(sla
     assert not_found == ["gone@example.com"]
 
 
+@pytest.mark.parametrize("count", [0, 19, 20])
+def test_approver_lookup_uses_individual_calls_only_for_small_groups(slack_helpers_module, count):
+    sh = slack_helpers_module
+    emails = [f"approver{i}@example.com" for i in range(count)]
+    users = [{"id": f"U{i}", "real_name": f"Approver {i}", "profile": {"email": email}} for i, email in enumerate(emails)]
+    client = MagicMock()
+    client.users_lookupByEmail.side_effect = [MagicMock(data={"user": user}) for user in users]
+    client.users_list.return_value = {"members": users[::-1], "response_metadata": {"next_cursor": ""}}
+
+    approvers, not_found = sh.find_approvers_in_slack(client, emails)
+
+    assert [user.id for user in approvers] == [f"U{i}" for i in range(count)]
+    assert not_found == []
+    assert client.users_lookupByEmail.call_count == (count if count < 20 else 0)
+    assert client.users_list.call_count == (1 if count >= 20 else 0)
+
+
+def test_large_approver_group_uses_two_pages_instead_of_sixty_email_lookups(slack_helpers_module):
+    sh = slack_helpers_module
+    emails = [f"approver{i}@example.com" for i in range(60)]
+    users = [{"id": f"U{i}", "real_name": f"Approver {i}", "profile": {"email": email}} for i, email in enumerate(emails)]
+    emails[0] = "Approver0@EXAMPLE.COM"
+    client = MagicMock()
+    client.users_lookupByEmail.side_effect = AssertionError("Large groups must not make individual email lookups")
+    client.users_list.side_effect = [
+        {"members": users[30:][::-1], "response_metadata": {"next_cursor": "second-page"}},
+        {"members": users[:30][::-1], "response_metadata": {"next_cursor": "unneeded-page"}},
+    ]
+
+    approvers, not_found = sh.find_approvers_in_slack(client, emails)
+
+    assert [user.id for user in approvers] == [f"U{i}" for i in range(60)]
+    assert not_found == []
+    assert [call.kwargs["cursor"] for call in client.users_list.call_args_list] == [None, "second-page"]
+
+
+def test_directory_lookup_reports_missing_and_deactivated_approvers_after_last_page(slack_helpers_module):
+    sh = slack_helpers_module
+    emails = [f"approver{i}@example.com" for i in range(20)]
+    users = [{"id": f"U{i}", "real_name": f"Approver {i}", "profile": {"email": email}} for i, email in enumerate(emails)]
+    client = MagicMock()
+    client.users_list.side_effect = [
+        {
+            "members": [*users[:17], users[17] | {"deleted": True}, {"id": "USLACKBOT", "profile": {}}],
+            "response_metadata": {"next_cursor": "second-page"},
+        },
+        {"members": [users[17], users[18] | {"deleted": True}], "response_metadata": {"next_cursor": ""}},
+    ]
+
+    approvers, not_found = sh.find_approvers_in_slack(client, emails)
+
+    assert [user.id for user in approvers] == [f"U{i}" for i in range(18)]
+    assert not_found == ["approver18@example.com", "approver19@example.com"]
+
+
+@pytest.mark.parametrize("error", ["invalid_auth", "missing_scope", "ratelimited"])
+def test_directory_lookup_propagates_later_page_failure_instead_of_returning_partial_results(slack_helpers_module, error):
+    sh = slack_helpers_module
+    client = MagicMock()
+    failure = sh.slack_sdk.errors.SlackApiError(error, {"ok": False, "error": error})
+    client.users_list.side_effect = [
+        {
+            "members": [{"id": "U0", "real_name": "Approver 0", "profile": {"email": "approver0@example.com"}}],
+            "response_metadata": {"next_cursor": "second-page"},
+        },
+        failure,
+    ]
+
+    with pytest.raises(sh.slack_sdk.errors.SlackApiError) as raised:
+        sh.find_approvers_in_slack(client, [f"approver{i}@example.com" for i in range(20)])
+
+    assert raised.value is failure
+
+
 def test_find_approvers_in_slack_reraises_a_broken_slack_integration_instead_of_reporting_not_found(slack_helpers_module):
     """Regression test (found in a final pre-delivery review): a Slack
     error other than "users_not_found" -- invalid_auth from a rotated bot
